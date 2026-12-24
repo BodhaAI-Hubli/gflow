@@ -13,8 +13,8 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "GFlow — Live Queue & Digital Token",
-  description: "Skip the line. Track live tokens.",
+  title: "GFlow — College Live Queue & Digital Token",
+  description: "Skip the line. Find your faculty queue and track live tokens.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

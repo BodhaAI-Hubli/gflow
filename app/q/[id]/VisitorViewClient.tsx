@@ -1,16 +1,28 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type FormEvent,
+} from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import {
   AlertCircle,
   AlertTriangle,
   BellRing,
+  Building2,
   CheckCircle2,
   Clock,
+  DoorOpen,
+  IdCard,
   Loader2,
   PauseCircle,
+  Phone,
   RefreshCw,
   Ticket,
   Users,
@@ -18,11 +30,16 @@ import {
   VolumeX,
 } from "lucide-react";
 import {
+  PUBLIC_QUEUE_COLUMNS,
+  VISIT_PURPOSES,
+  getQueueDisplayName,
   isValidUuid,
+  stripPrivateQueueFields,
   supabase,
   type Queue,
   type Token,
 } from "@/lib/supabase";
+import { getTodayIST } from "@/lib/date";
 import {
   createOrResumeAudioContext,
   playTurnChime,
@@ -32,18 +49,56 @@ import { BrandLogo } from "@/components/BrandLogo";
 import { StatusBadge } from "@/components/StatusBadge";
 import { QueueNotFound } from "@/components/QueueNotFound";
 
+const VISITOR_PROFILE_KEY = "gflow_visitor_profile";
+const MAX_INSERT_RETRIES = 3;
+
+interface VisitorProfile {
+  name?: string;
+  usn?: string;
+  phone?: string;
+}
+
 function formatToken(num: number): string {
   return `#${num}`;
 }
 
-function getStorageKey(queueId: string): string {
-  return `gflow_token_${queueId}`;
+function getTokenStorageKey(queueId: string, dateStr: string): string {
+  return `gflow_token_${queueId}_${dateStr}`;
 }
+
+function loadVisitorProfile(): VisitorProfile | null {
+  try {
+    const raw = localStorage.getItem(VISITOR_PROFILE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === "object") {
+      const obj = parsed as Record<string, unknown>;
+      return {
+        name: typeof obj.name === "string" ? obj.name : "",
+        usn: typeof obj.usn === "string" ? obj.usn : "",
+        phone: typeof obj.phone === "string" ? obj.phone : "",
+      };
+    }
+  } catch {
+    // Ignore storage/parse errors
+  }
+  return null;
+}
+
+function saveVisitorProfile(profile: VisitorProfile): void {
+  try {
+    localStorage.setItem(VISITOR_PROFILE_KEY, JSON.stringify(profile));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+const emptySubscribe = () => () => {};
 
 export default function VisitorViewClient() {
   const params = useParams<{ id: string }>();
-  const queueId = typeof params?.id === "string" ? params.id : "";
-  const hasValidId = Boolean(queueId && isValidUuid(queueId));
+  const rawParam = typeof params?.id === "string" ? params.id.trim() : "";
+  const today = useSyncExternalStore(emptySubscribe, getTodayIST, () => "");
 
   const [queue, setQueue] = useState<Queue | null>(null);
   const [tokens, setTokens] = useState<Token[]>([]);
@@ -52,29 +107,36 @@ export default function VisitorViewClient() {
   const [notFound, setNotFound] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
+  // Booking form fields
   const [visitorName, setVisitorName] = useState("");
+  const [usnOrId, setUsnOrId] = useState("");
+  const [phone, setPhone] = useState("");
+  const [purpose, setPurpose] = useState<string>(VISIT_PURPOSES[0]);
   const [joining, setJoining] = useState(false);
   const [joinError, setJoinError] = useState<string | null>(null);
   const [resetNotice, setResetNotice] = useState<string | null>(null);
 
+  // Sound alerts state
   const [soundEnabled, setSoundEnabled] = useState(false);
+  const [soundUnavailableNote, setSoundUnavailableNote] = useState<
+    string | null
+  >(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const chimedTokenIdRef = useRef<string | null>(null);
 
   const clearSavedToken = useCallback(
-    (id: string) => {
+    (qId: string) => {
       try {
-        localStorage.removeItem(getStorageKey(id));
+        localStorage.removeItem(getTokenStorageKey(qId, today));
       } catch {
         // Ignore storage errors
       }
       setMyTokenId(null);
       chimedTokenIdRef.current = null;
     },
-    []
+    [today]
   );
 
-  // Clean up Web Audio context on unmount
   useEffect(() => {
     return () => {
       if (audioCtxRef.current && audioCtxRef.current.state !== "closed") {
@@ -83,12 +145,14 @@ export default function VisitorViewClient() {
     };
   }, []);
 
-  const refetchTokensAndVerify = useCallback(
-    async (id: string) => {
+  const refetchTodayTokensAndVerify = useCallback(
+    async (qId: string) => {
+      if (!qId || !today) return;
       const { data, error } = await supabase
         .from("tokens")
         .select("*")
-        .eq("queue_id", id)
+        .eq("queue_id", qId)
+        .eq("queue_date", today)
         .order("token_number", { ascending: true });
 
       if (error) return;
@@ -97,22 +161,22 @@ export default function VisitorViewClient() {
 
       let savedId: string | null = null;
       try {
-        savedId = localStorage.getItem(getStorageKey(id));
+        savedId = localStorage.getItem(getTokenStorageKey(qId, today));
       } catch {
         savedId = null;
       }
 
       if (savedId && !list.some((t) => t.id === savedId)) {
-        clearSavedToken(id);
-        setResetNotice("The queue was reset. Feel free to grab a new token.");
+        clearSavedToken(qId);
+        setResetNotice("Today's queue was cleared. You can book a new token.");
       }
     },
-    [clearSavedToken]
+    [today, clearSavedToken]
   );
 
-  // Initial load + verify localStorage token + Realtime subscriptions
+  // 1) Resolve queue by UUID or permanent slug & load today's tokens
   useEffect(() => {
-    if (!hasValidId) {
+    if (!rawParam || !today) {
       return;
     }
 
@@ -124,42 +188,63 @@ export default function VisitorViewClient() {
       setLoadError(null);
 
       try {
-        const [queueRes, tokensRes] = await Promise.all([
-          supabase.from("queues").select("*").eq("id", queueId).maybeSingle(),
-          supabase
-            .from("tokens")
-            .select("*")
-            .eq("queue_id", queueId)
-            .order("token_number", { ascending: true }),
-        ]);
+        const lookupColumn = isValidUuid(rawParam) ? "id" : "slug";
+        const { data: queueRow, error: queueError } = await supabase
+          .from("queues")
+          .select(PUBLIC_QUEUE_COLUMNS)
+          .eq(lookupColumn, rawParam)
+          .maybeSingle();
 
         if (isCancelled) return;
 
-        if (queueRes.error) {
-          if (queueRes.error.code === "22P02") {
+        if (queueError) {
+          if (queueError.code === "22P02") {
             setNotFound(true);
           } else {
-            setLoadError(queueRes.error.message || "Failed to load queue.");
+            setLoadError(queueError.message || "Failed to load queue.");
           }
           setLoading(false);
           return;
         }
 
-        if (!queueRes.data) {
+        if (!queueRow) {
           setNotFound(true);
           setLoading(false);
           return;
         }
 
-        setQueue(queueRes.data as Queue);
+        const loadedQueue = stripPrivateQueueFields(
+          queueRow as unknown as Record<string, unknown>
+        );
+        setQueue(loadedQueue);
 
-        const loadedTokens = (tokensRes.data as Token[]) ?? [];
+        const { data: tokenRows, error: tokensError } = await supabase
+          .from("tokens")
+          .select("*")
+          .eq("queue_id", loadedQueue.id)
+          .eq("queue_date", today)
+          .order("token_number", { ascending: true });
+
+        if (isCancelled) return;
+
+        const loadedTokens =
+          !tokensError && tokenRows ? (tokenRows as Token[]) : [];
         setTokens(loadedTokens);
 
-        // Check localStorage for existing token and verify it still exists in Supabase
+        // Pre-fill saved visitor profile for returning students
+        const savedProfile = loadVisitorProfile();
+        if (savedProfile) {
+          if (savedProfile.name) setVisitorName((prev) => prev || savedProfile.name || "");
+          if (savedProfile.usn) setUsnOrId((prev) => prev || (savedProfile.usn || "").toUpperCase());
+          if (savedProfile.phone) setPhone((prev) => prev || savedProfile.phone || "");
+        }
+
+        // Check localStorage for today's active token and verify it still exists
         let savedTokenId: string | null = null;
         try {
-          savedTokenId = localStorage.getItem(getStorageKey(queueId));
+          savedTokenId = localStorage.getItem(
+            getTokenStorageKey(loadedQueue.id, today)
+          );
         } catch {
           savedTokenId = null;
         }
@@ -169,12 +254,12 @@ export default function VisitorViewClient() {
           if (existsInList) {
             setMyTokenId(savedTokenId);
           } else {
-            // Double-check directly in Supabase in case list didn't include it
             const { data: verified } = await supabase
               .from("tokens")
               .select("*")
               .eq("id", savedTokenId)
-              .eq("queue_id", queueId)
+              .eq("queue_id", loadedQueue.id)
+              .eq("queue_date", today)
               .maybeSingle();
 
             if (isCancelled) return;
@@ -190,8 +275,7 @@ export default function VisitorViewClient() {
               );
               setMyTokenId(verifiedToken.id);
             } else {
-              // Queue was reset or token deleted — clear stale storage
-              clearSavedToken(queueId);
+              clearSavedToken(loadedQueue.id);
             }
           }
         }
@@ -210,15 +294,25 @@ export default function VisitorViewClient() {
 
     void loadInitial();
 
+    return () => {
+      isCancelled = true;
+    };
+  }, [rawParam, today, clearSavedToken]);
+
+  // 2) Subscribe to Supabase Realtime using the resolved queue UUID
+  const resolvedQueueId = queue?.id ?? "";
+  useEffect(() => {
+    if (!resolvedQueueId || !today) return;
+
     const channel = supabase
-      .channel(`gflow-visitor-${queueId}`)
+      .channel(`gflow-visitor-${resolvedQueueId}`)
       .on(
         "postgres_changes",
         {
           event: "*",
           schema: "public",
           table: "queues",
-          filter: `id=eq.${queueId}`,
+          filter: `id=eq.${resolvedQueueId}`,
         },
         (payload) => {
           if (payload.eventType === "DELETE") {
@@ -227,7 +321,9 @@ export default function VisitorViewClient() {
             return;
           }
           if (payload.new) {
-            setQueue(payload.new as Queue);
+            setQueue(
+              stripPrivateQueueFields(payload.new as Record<string, unknown>)
+            );
           }
         }
       )
@@ -237,11 +333,12 @@ export default function VisitorViewClient() {
           event: "*",
           schema: "public",
           table: "tokens",
-          filter: `queue_id=eq.${queueId}`,
+          filter: `queue_id=eq.${resolvedQueueId}`,
         },
         (payload) => {
           if (payload.eventType === "INSERT") {
             const incoming = payload.new as Token;
+            if (incoming.queue_date !== today) return;
             setTokens((prev) => {
               if (prev.some((t) => t.id === incoming.id)) {
                 return prev
@@ -254,6 +351,7 @@ export default function VisitorViewClient() {
             });
           } else if (payload.eventType === "UPDATE") {
             const updated = payload.new as Token;
+            if (updated.queue_date !== today) return;
             setTokens((prev) => {
               const exists = prev.some((t) => t.id === updated.id);
               const next = exists
@@ -267,18 +365,20 @@ export default function VisitorViewClient() {
               setTokens((prev) => prev.filter((t) => t.id !== deletedId));
               let savedId: string | null = null;
               try {
-                savedId = localStorage.getItem(getStorageKey(queueId));
+                savedId = localStorage.getItem(
+                  getTokenStorageKey(resolvedQueueId, today)
+                );
               } catch {
                 savedId = null;
               }
               if (savedId && savedId === deletedId) {
-                clearSavedToken(queueId);
+                clearSavedToken(resolvedQueueId);
                 setResetNotice(
-                  "The queue was reset. Feel free to grab a new token."
+                  "Today's queue was cleared. You can book a new token."
                 );
               }
             } else {
-              void refetchTokensAndVerify(queueId);
+              void refetchTodayTokensAndVerify(resolvedQueueId);
             }
           }
         }
@@ -286,15 +386,23 @@ export default function VisitorViewClient() {
       .subscribe();
 
     return () => {
-      isCancelled = true;
       void supabase.removeChannel(channel);
     };
-  }, [queueId, hasValidId, clearSavedToken, refetchTokensAndVerify]);
+  }, [resolvedQueueId, today, clearSavedToken, refetchTodayTokensAndVerify]);
 
   const myToken = useMemo(() => {
     if (!myTokenId) return null;
     return tokens.find((t) => t.id === myTokenId) ?? null;
   }, [tokens, myTokenId]);
+
+  // Strictly derive today's Currently Serving # from today's tokens
+  const todayServingToken = useMemo(
+    () => tokens.find((t) => t.status === "serving") ?? null,
+    [tokens]
+  );
+  const todayServingNumber = todayServingToken
+    ? todayServingToken.token_number
+    : 0;
 
   const totalWaiting = useMemo(
     () => tokens.filter((t) => t.status === "waiting").length,
@@ -315,13 +423,7 @@ export default function VisitorViewClient() {
   const isCompleted = myToken?.status === "completed";
   const isSkipped = myToken?.status === "skipped";
   const isMyTurn = Boolean(
-    myToken &&
-      queue &&
-      !isCompleted &&
-      !isSkipped &&
-      (myToken.status === "serving" ||
-        (queue.current_token > 0 &&
-          queue.current_token === myToken.token_number))
+    myToken && !isCompleted && !isSkipped && myToken.status === "serving"
   );
 
   // Play Web Audio chime strictly once when it becomes the visitor's turn
@@ -338,15 +440,30 @@ export default function VisitorViewClient() {
   }, [isMyTurn, myToken, soundEnabled]);
 
   function handleToggleSound() {
+    setSoundUnavailableNote(null);
+
     if (soundEnabled) {
       setSoundEnabled(false);
       return;
     }
 
     const ctx = createOrResumeAudioContext(audioCtxRef.current);
+    if (!ctx) {
+      setSoundUnavailableNote(
+        "Audio alerts are not supported in this browser. Please keep this screen visible to watch for your turn."
+      );
+      return;
+    }
+
     audioCtxRef.current = ctx;
     setSoundEnabled(true);
     playUnlockPing(ctx);
+
+    if (ctx.state === "suspended") {
+      setSoundUnavailableNote(
+        "Sound may be muted by your device's silent mode. Keep this tab open for visual turn alerts."
+      );
+    }
   }
 
   async function handleJoinQueue(e: FormEvent<HTMLFormElement>) {
@@ -364,62 +481,102 @@ export default function VisitorViewClient() {
     }
 
     const trimmedName = visitorName.trim();
+    const normalizedUsn = usnOrId.trim().toUpperCase();
+    const trimmedPhone = phone.trim();
+
     if (!trimmedName) {
-      setJoinError("Please enter your name to get a token.");
+      setJoinError("Please enter your full name.");
+      return;
+    }
+
+    if (!normalizedUsn) {
+      setJoinError("Please enter your USN / Student ID.");
       return;
     }
 
     setJoining(true);
     try {
-      const { data: latestRow, error: maxError } = await supabase
-        .from("tokens")
-        .select("token_number")
-        .eq("queue_id", queue.id)
-        .order("token_number", { ascending: false })
-        .limit(1)
-        .maybeSingle();
+      let issuedToken: Token | null = null;
+      let lastErrorMessage = "Could not issue your token. Please try again.";
 
-      if (maxError) {
-        throw new Error(maxError.message);
+      // Retry up to 3 times on Postgres unique constraint collision (23505)
+      for (let attempt = 1; attempt <= MAX_INSERT_RETRIES; attempt += 1) {
+        const { data: latestRow, error: maxError } = await supabase
+          .from("tokens")
+          .select("token_number")
+          .eq("queue_id", queue.id)
+          .eq("queue_date", today)
+          .order("token_number", { ascending: false })
+          .limit(1)
+          .maybeSingle();
+
+        if (maxError) {
+          throw new Error(maxError.message);
+        }
+
+        const maxNumber =
+          latestRow && typeof latestRow.token_number === "number"
+            ? latestRow.token_number
+            : 0;
+        const nextNumber = maxNumber + 1;
+
+        const { data: inserted, error: insertError } = await supabase
+          .from("tokens")
+          .insert({
+            queue_id: queue.id,
+            queue_date: today,
+            token_number: nextNumber,
+            visitor_name: trimmedName,
+            usn_or_id: normalizedUsn,
+            phone: trimmedPhone || null,
+            purpose: purpose || "General",
+            status: "waiting",
+          })
+          .select("*")
+          .single();
+
+        if (!insertError && inserted) {
+          issuedToken = inserted as Token;
+          break;
+        }
+
+        if (insertError?.code === "23505" && attempt < MAX_INSERT_RETRIES) {
+          lastErrorMessage =
+            "Another student booked at the exact same moment. Please tap Get My Token again.";
+          continue;
+        }
+
+        throw new Error(insertError?.message || lastErrorMessage);
       }
 
-      const maxNumber =
-        latestRow && typeof latestRow.token_number === "number"
-          ? latestRow.token_number
-          : 0;
-      const nextNumber = maxNumber + 1;
-
-      const { data: inserted, error: insertError } = await supabase
-        .from("tokens")
-        .insert({
-          queue_id: queue.id,
-          token_number: nextNumber,
-          visitor_name: trimmedName,
-          status: "waiting",
-        })
-        .select("*")
-        .single();
-
-      if (insertError) {
-        throw new Error(insertError.message);
+      if (!issuedToken) {
+        throw new Error(lastErrorMessage);
       }
 
-      const newToken = inserted as Token;
+      saveVisitorProfile({
+        name: trimmedName,
+        usn: normalizedUsn,
+        phone: trimmedPhone,
+      });
 
       try {
-        localStorage.setItem(getStorageKey(queue.id), newToken.id);
+        localStorage.setItem(
+          getTokenStorageKey(queue.id, today),
+          issuedToken.id
+        );
       } catch {
-        // Ignore storage restriction errors
+        // Ignore storage errors
       }
 
       chimedTokenIdRef.current = null;
       setTokens((prev) =>
-        prev.some((t) => t.id === newToken.id)
+        prev.some((t) => t.id === issuedToken.id)
           ? prev
-          : [...prev, newToken].sort((a, b) => a.token_number - b.token_number)
+          : [...prev, issuedToken].sort(
+              (a, b) => a.token_number - b.token_number
+            )
       );
-      setMyTokenId(newToken.id);
-      setVisitorName("");
+      setMyTokenId(issuedToken.id);
     } catch (err) {
       setJoinError(
         err instanceof Error
@@ -438,8 +595,13 @@ export default function VisitorViewClient() {
     setResetNotice(null);
   }
 
-  if (!hasValidId) {
-    return <QueueNotFound />;
+  if (!rawParam) {
+    return (
+      <QueueNotFound
+        title="Teacher queue not found"
+        message="This QR link is invalid or the faculty queue could not be found."
+      />
+    );
   }
 
   if (loading) {
@@ -454,7 +616,12 @@ export default function VisitorViewClient() {
   }
 
   if (notFound || !queue) {
-    return <QueueNotFound />;
+    return (
+      <QueueNotFound
+        title="Teacher queue not found"
+        message="This faculty queue doesn't exist or the permanent QR link may have changed."
+      />
+    );
   }
 
   if (loadError) {
@@ -470,32 +637,57 @@ export default function VisitorViewClient() {
             href="/"
             className="mt-5 inline-flex items-center justify-center rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700"
           >
-            Back to Home
+            Back to Faculty Directory
           </Link>
         </div>
       </div>
     );
   }
 
+  const displayTeacherName = getQueueDisplayName(queue);
+  const showCounterSubtitle =
+    Boolean(queue.teacher_name?.trim()) &&
+    queue.name.trim() !== displayTeacherName.trim();
   const isQueueUnavailable = queue.status !== "open";
 
   return (
     <div className="flex min-h-screen flex-col bg-slate-50 px-4 py-6 sm:py-10">
       <div className="mx-auto flex w-full max-w-md flex-1 flex-col justify-center">
-        {/* Top Brand + Queue Header */}
+        {/* Top Brand + Teacher Header */}
         <header className="mb-6 flex flex-col items-center text-center">
           <Link href="/" className="mb-4 transition-opacity hover:opacity-90">
             <BrandLogo size="sm" />
           </Link>
-          <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-            {queue.name}
+          <h1 className="text-2xl font-extrabold tracking-tight text-slate-900">
+            {displayTeacherName}
           </h1>
-          <div className="mt-2.5">
+          {showCounterSubtitle && (
+            <p className="mt-0.5 text-sm font-medium text-slate-500">
+              {queue.name}
+            </p>
+          )}
+          {(queue.department || queue.room_no) && (
+            <div className="mt-2.5 flex flex-wrap items-center justify-center gap-2 text-xs">
+              {queue.department && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 font-medium text-slate-700 ring-1 ring-inset ring-slate-200">
+                  <Building2 className="h-3.5 w-3.5 text-slate-400" />
+                  {queue.department}
+                </span>
+              )}
+              {queue.room_no && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 font-medium text-slate-700 ring-1 ring-inset ring-slate-200">
+                  <DoorOpen className="h-3.5 w-3.5 text-slate-400" />
+                  {queue.room_no}
+                </span>
+              )}
+            </div>
+          )}
+          <div className="mt-3">
             <StatusBadge status={queue.status} />
           </div>
         </header>
 
-        {/* STATE A: No active token yet */}
+        {/* STATE A: Booking Form */}
         {!myToken ? (
           <div className="space-y-4">
             {resetNotice && (
@@ -508,19 +700,19 @@ export default function VisitorViewClient() {
               </div>
             )}
 
-            {/* Quick Live Snapshot */}
+            {/* Today's Live Snapshot */}
             <div className="grid grid-cols-2 gap-3">
               <div className="rounded-2xl border border-slate-200 bg-white p-4 text-center shadow-sm">
                 <p className="text-xs font-medium uppercase tracking-wider text-slate-500">
                   Now Serving
                 </p>
                 <p className="mt-1.5 text-3xl font-extrabold tabular-nums text-indigo-600">
-                  {formatToken(queue.current_token)}
+                  {formatToken(todayServingNumber)}
                 </p>
               </div>
               <div className="rounded-2xl border border-slate-200 bg-white p-4 text-center shadow-sm">
                 <p className="text-xs font-medium uppercase tracking-wider text-slate-500">
-                  People Waiting
+                  Waiting Today
                 </p>
                 <p className="mt-1.5 flex items-center justify-center gap-1.5 text-3xl font-extrabold tabular-nums text-slate-900">
                   <Users className="h-5 w-5 text-slate-400" />
@@ -529,14 +721,14 @@ export default function VisitorViewClient() {
               </div>
             </div>
 
-            {/* Join Form Card */}
+            {/* Booking Form Card */}
             <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm sm:p-7">
               <div className="mb-5 text-center">
                 <h2 className="text-lg font-bold text-slate-900">
-                  Get your digital token
+                  Book today&apos;s token
                 </h2>
                 <p className="mt-1 text-sm text-slate-500">
-                  Track your turn live from your phone — no app required.
+                  Your details are saved on this phone for faster future scans.
                 </p>
               </div>
 
@@ -545,7 +737,7 @@ export default function VisitorViewClient() {
                   <PauseCircle className="mt-0.5 h-4 w-4 shrink-0" />
                   <span>
                     {queue.status === "paused"
-                      ? "This queue is currently paused. New tokens will open shortly."
+                      ? "This queue is currently paused. New bookings will open shortly."
                       : "This queue is currently closed."}
                   </span>
                 </div>
@@ -557,7 +749,7 @@ export default function VisitorViewClient() {
                     htmlFor="visitor-name"
                     className="mb-1.5 block text-sm font-medium text-slate-700"
                   >
-                    Your Name
+                    Full Name <span className="text-rose-500">*</span>
                   </label>
                   <input
                     id="visitor-name"
@@ -565,7 +757,7 @@ export default function VisitorViewClient() {
                     required
                     maxLength={60}
                     autoComplete="name"
-                    placeholder="Enter your name"
+                    placeholder="Enter your full name"
                     value={visitorName}
                     onChange={(e) => {
                       setVisitorName(e.target.value);
@@ -574,6 +766,79 @@ export default function VisitorViewClient() {
                     disabled={joining || isQueueUnavailable}
                     className="block w-full rounded-xl border border-slate-200 bg-slate-50/50 px-4 py-3.5 text-base text-slate-900 placeholder:text-slate-400 transition focus:border-indigo-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 disabled:cursor-not-allowed disabled:opacity-60"
                   />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="visitor-usn"
+                    className="mb-1.5 flex items-center gap-1.5 text-sm font-medium text-slate-700"
+                  >
+                    <IdCard className="h-4 w-4 text-slate-400" />
+                    USN / Student ID <span className="text-rose-500">*</span>
+                  </label>
+                  <input
+                    id="visitor-usn"
+                    type="text"
+                    required
+                    maxLength={32}
+                    autoComplete="off"
+                    autoCapitalize="characters"
+                    placeholder="e.g., 1AB22BC001"
+                    value={usnOrId}
+                    onChange={(e) => {
+                      setUsnOrId(e.target.value.toUpperCase());
+                      if (joinError) setJoinError(null);
+                    }}
+                    disabled={joining || isQueueUnavailable}
+                    className="block w-full rounded-xl border border-slate-200 bg-slate-50/50 px-4 py-3.5 font-mono text-base uppercase text-slate-900 placeholder:normal-case placeholder:font-sans placeholder:text-slate-400 transition focus:border-indigo-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 disabled:cursor-not-allowed disabled:opacity-60"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="visitor-phone"
+                    className="mb-1.5 flex items-center gap-1.5 text-sm font-medium text-slate-700"
+                  >
+                    <Phone className="h-4 w-4 text-slate-400" />
+                    Phone Number{" "}
+                    <span className="font-normal text-slate-400">
+                      (optional)
+                    </span>
+                  </label>
+                  <input
+                    id="visitor-phone"
+                    type="tel"
+                    inputMode="tel"
+                    maxLength={15}
+                    autoComplete="tel"
+                    placeholder="10-digit mobile number"
+                    value={phone}
+                    onChange={(e) => setPhone(e.target.value)}
+                    disabled={joining || isQueueUnavailable}
+                    className="block w-full rounded-xl border border-slate-200 bg-slate-50/50 px-4 py-3.5 text-base text-slate-900 placeholder:text-slate-400 transition focus:border-indigo-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 disabled:cursor-not-allowed disabled:opacity-60"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="visitor-purpose"
+                    className="mb-1.5 block text-sm font-medium text-slate-700"
+                  >
+                    Purpose of Visit
+                  </label>
+                  <select
+                    id="visitor-purpose"
+                    value={purpose}
+                    onChange={(e) => setPurpose(e.target.value)}
+                    disabled={joining || isQueueUnavailable}
+                    className="block w-full rounded-xl border border-slate-200 bg-slate-50/50 px-4 py-3.5 text-base text-slate-900 transition focus:border-indigo-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    {VISIT_PURPOSES.map((item) => (
+                      <option key={item} value={item}>
+                        {item}
+                      </option>
+                    ))}
+                  </select>
                 </div>
 
                 {joinError && (
@@ -594,7 +859,7 @@ export default function VisitorViewClient() {
                   {joining ? (
                     <>
                       <Loader2 className="h-5 w-5 animate-spin" />
-                      Issuing Token...
+                      Booking Token...
                     </>
                   ) : (
                     <>
@@ -614,7 +879,6 @@ export default function VisitorViewClient() {
         ) : (
           /* STATE B: Live Token Card */
           <div className="space-y-4">
-            {/* Dynamic Status Banners */}
             {isMyTurn && (
               <div
                 role="alert"
@@ -626,7 +890,9 @@ export default function VisitorViewClient() {
                     It&apos;s Your Turn!
                   </p>
                   <p className="text-xs font-medium text-emerald-100">
-                    Please proceed to the counter now.
+                    Please proceed to{" "}
+                    {queue.room_no ? `Cabin ${queue.room_no}` : "the counter"}{" "}
+                    now.
                   </p>
                 </div>
               </div>
@@ -653,7 +919,7 @@ export default function VisitorViewClient() {
                   className="mt-5 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-3.5 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700"
                 >
                   <Ticket className="h-4 w-4" />
-                  Get a New Token
+                  Book Another Token
                 </button>
               </div>
             )}
@@ -685,7 +951,6 @@ export default function VisitorViewClient() {
               </div>
             )}
 
-            {/* Main Live Token Display Card (for waiting / serving) */}
             {!isCompleted && !isSkipped && (
               <>
                 <div
@@ -705,21 +970,28 @@ export default function VisitorViewClient() {
                   >
                     {formatToken(myToken.token_number)}
                   </div>
-                  <p className="mt-3 text-lg font-semibold text-slate-900">
+                  <p className="mt-3 text-lg font-bold text-slate-900">
                     {myToken.visitor_name}
                   </p>
+                  <div className="mt-1.5 flex flex-wrap items-center justify-center gap-2 text-xs">
+                    {myToken.usn_or_id && (
+                      <span className="rounded-md bg-slate-100 px-2.5 py-0.5 font-mono font-semibold text-slate-700">
+                        {myToken.usn_or_id}
+                      </span>
+                    )}
+                    <span className="rounded-md bg-indigo-50 px-2.5 py-0.5 font-semibold text-indigo-700">
+                      {myToken.purpose || "General"}
+                    </span>
+                  </div>
 
-                  {/* Estimated Wait Time Badge */}
-                  {!isMyTurn && (
+                  {!isMyTurn ? (
                     <div className="mt-4 inline-flex items-center gap-1.5 rounded-full bg-indigo-50 px-3.5 py-1.5 text-sm font-semibold text-indigo-700 ring-1 ring-inset ring-indigo-600/15">
                       <Clock className="h-4 w-4" />
                       {peopleAhead === 0
                         ? "You're up next!"
                         : `Est. wait: ~${estWaitMins} ${estWaitMins === 1 ? "min" : "mins"}`}
                     </div>
-                  )}
-
-                  {isMyTurn && (
+                  ) : (
                     <div className="mt-4 inline-flex items-center gap-1.5 rounded-full bg-emerald-100 px-3.5 py-1.5 text-sm font-semibold text-emerald-800">
                       Now being served
                     </div>
@@ -733,7 +1005,7 @@ export default function VisitorViewClient() {
                       Now Serving
                     </p>
                     <p className="mt-2 text-3xl font-extrabold tabular-nums text-slate-900">
-                      {formatToken(queue.current_token)}
+                      {formatToken(todayServingNumber)}
                     </p>
                   </div>
                   <div className="rounded-2xl border border-slate-200 bg-white p-5 text-center shadow-sm">
@@ -769,6 +1041,12 @@ export default function VisitorViewClient() {
                   )}
                 </button>
 
+                {soundUnavailableNote && (
+                  <p className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-center text-xs text-amber-800">
+                    {soundUnavailableNote}
+                  </p>
+                )}
+
                 {queue.status === "paused" && !isMyTurn && (
                   <div className="flex items-center justify-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs font-medium text-amber-800">
                     <PauseCircle className="h-4 w-4 shrink-0" />
@@ -777,13 +1055,21 @@ export default function VisitorViewClient() {
                 )}
 
                 <p className="pt-1 text-center text-xs text-slate-400">
-                  This page updates automatically in real time. Keep this tab
-                  open.
+                  Live updates active for {today} (IST). Keep this tab open.
                 </p>
               </>
             )}
           </div>
         )}
+
+        <footer className="mt-6 text-center">
+          <Link
+            href="/"
+            className="text-xs font-medium text-slate-400 transition hover:text-slate-600"
+          >
+            Browse all faculty queues
+          </Link>
+        </footer>
       </div>
     </div>
   );
